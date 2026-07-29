@@ -378,6 +378,7 @@ def main():
     parser.add_argument('--tile_width', type=int, default=-1, help='Latent tile width. -1 uses tile_size; 0 uses full width.')
     parser.add_argument('--tile_overlap_height', type=int, default=-1, help='Latent overlap. -1 uses 50 percent.')
     parser.add_argument('--tile_overlap_width', type=int, default=-1, help='Latent overlap. -1 uses 50 percent.')
+    parser.add_argument("--tile_blend", choices=("hard", "cosine"), default="hard", help="Blend overlapping denoising tiles.")
     parser.add_argument('--num_temporal_process_frames', type=int, default=121)
     parser.add_argument("--num_inference_steps", type=int, default=50)
     parser.add_argument("--guidance_scale", type=int, default=6)
@@ -496,6 +497,7 @@ def main():
     else:
         pipe.enable_model_cpu_offload(device=args.device)
     pipe._profile_cuda = args.profile_cuda
+    pipe._vivid_tile_blend = args.tile_blend
     if args.fuse_qkv:
         pipe.fuse_qkv_projections()
 

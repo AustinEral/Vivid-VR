@@ -79,7 +79,8 @@ def prepare_tiling_infos_generator(
     enable_spatial_tiling=False,
     enable_temporal_tiling=False,
     tile_size=128, tile_stride=64,
-    temporal_tile_size=31, temporal_tile_stride=15
+    temporal_tile_size=31, temporal_tile_stride=15,
+    blend_mode="hard",
 ):
     if not enable_spatial_tiling and not enable_temporal_tiling:
         yield [slice(None), torch.ones_like(latents)]
@@ -129,21 +130,62 @@ def prepare_tiling_infos_generator(
             start = tile_size - (math.floor(float_padding) + remainder)
         return slice(start, end)
 
-    for ti, hi, wi in itertools.product(ti_list, hi_list, wi_list):
+    def cosine_axis_weights(starts, index, tile_size, axis_size, device, dtype):
+        start = starts[index]
+        end = min(start + tile_size, axis_size)
+        weights = torch.ones(end - start, device=device, dtype=dtype)
+        if index > 0:
+            previous_end = min(starts[index - 1] + tile_size, axis_size)
+            overlap = max(0, previous_end - start)
+            if overlap:
+                phase = torch.arange(1, overlap + 1, device=device, dtype=torch.float32)
+                ramp = 0.5 - 0.5 * torch.cos(math.pi * phase / (overlap + 1))
+                weights[:overlap] = ramp.to(dtype=dtype)
+        if index + 1 < len(starts):
+            next_start = starts[index + 1]
+            overlap = max(0, end - next_start)
+            if overlap:
+                phase = torch.arange(overlap, 0, -1, device=device, dtype=torch.float32)
+                ramp = 0.5 - 0.5 * torch.cos(math.pi * phase / (overlap + 1))
+                weights[-overlap:] = ramp.to(dtype=dtype)
+        return weights
+
+    for ti_index, hi_index, wi_index in itertools.product(
+        range(len(ti_list)), range(len(hi_list)), range(len(wi_list))
+    ):
+        ti, hi, wi = ti_list[ti_index], hi_list[hi_index], wi_list[wi_index]
         ti_end = min(ti + t_tile_size, num_frames)
         hi_end = min(hi + h_tile_size, height)
         wi_end = min(wi + w_tile_size, width)
         tile_slice = (slice(None), slice(ti, ti_end), slice(None), slice(hi, hi_end), slice(wi, wi_end))
 
-        t_valid_slice = compute_valid_weights_range(ti, ti_end, num_frames, t_tile_size, t_tile_stride)
-        h_valid_slice = compute_valid_weights_range(hi, hi_end, height, h_tile_size, h_tile_stride)
-        w_valid_slice = compute_valid_weights_range(wi, wi_end, width, w_tile_size, w_tile_stride)
-        weights = torch.zeros(
-            (1, ti_end - ti, 1, hi_end - hi, wi_end - wi),
-            device=latents.device,
-            dtype=latents.dtype,
-        )
-        weights[:, t_valid_slice, :, h_valid_slice, w_valid_slice] = 1
+        if blend_mode == "cosine":
+            t_weights = cosine_axis_weights(
+                ti_list, ti_index, t_tile_size, num_frames, latents.device, latents.dtype
+            )
+            h_weights = cosine_axis_weights(
+                hi_list, hi_index, h_tile_size, height, latents.device, latents.dtype
+            )
+            w_weights = cosine_axis_weights(
+                wi_list, wi_index, w_tile_size, width, latents.device, latents.dtype
+            )
+            weights = (
+                t_weights.view(1, -1, 1, 1, 1)
+                * h_weights.view(1, 1, 1, -1, 1)
+                * w_weights.view(1, 1, 1, 1, -1)
+            )
+        elif blend_mode == "hard":
+            t_valid_slice = compute_valid_weights_range(ti, ti_end, num_frames, t_tile_size, t_tile_stride)
+            h_valid_slice = compute_valid_weights_range(hi, hi_end, height, h_tile_size, h_tile_stride)
+            w_valid_slice = compute_valid_weights_range(wi, wi_end, width, w_tile_size, w_tile_stride)
+            weights = torch.zeros(
+                (1, ti_end - ti, 1, hi_end - hi, wi_end - wi),
+                device=latents.device,
+                dtype=latents.dtype,
+            )
+            weights[:, t_valid_slice, :, h_valid_slice, w_valid_slice] = 1
+        else:
+            raise ValueError(f"Unsupported tile blend mode: {blend_mode}")
 
         yield tile_slice, weights
 
@@ -851,6 +893,7 @@ class CogVideoXVividVRControlNetPipeline(DiffusionPipeline, CogVideoXLoraLoaderM
             enable_spatial_tiling,
             tuple(tile_size) if isinstance(tile_size, (tuple, list)) else tile_size,
             tuple(tile_stride) if isinstance(tile_stride, (tuple, list)) else tile_stride,
+            getattr(self, "_vivid_tile_blend", "hard"),
         )
         tiling_cache = getattr(self, "_vivid_tiling_cache", {})
         tiling_infos = tiling_cache.get(tiling_cache_key)
@@ -861,6 +904,7 @@ class CogVideoXVividVRControlNetPipeline(DiffusionPipeline, CogVideoXLoraLoaderM
                 enable_temporal_tiling=False,
                 tile_size=tile_size,
                 tile_stride=tile_stride,
+                blend_mode=getattr(self, "_vivid_tile_blend", "hard"),
             ))
             tiling_cache[tiling_cache_key] = tiling_infos
             self._vivid_tiling_cache = tiling_cache
