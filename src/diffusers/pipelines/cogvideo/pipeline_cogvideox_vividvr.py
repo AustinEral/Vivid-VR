@@ -138,10 +138,14 @@ def prepare_tiling_infos_generator(
         t_valid_slice = compute_valid_weights_range(ti, ti_end, num_frames, t_tile_size, t_tile_stride)
         h_valid_slice = compute_valid_weights_range(hi, hi_end, height, h_tile_size, h_tile_stride)
         w_valid_slice = compute_valid_weights_range(wi, wi_end, width, w_tile_size, w_tile_stride)
-        weights = torch.zeros((1, ti_end - ti, 1, hi_end - hi, wi_end - wi))
+        weights = torch.zeros(
+            (1, ti_end - ti, 1, hi_end - hi, wi_end - wi),
+            device=latents.device,
+            dtype=latents.dtype,
+        )
         weights[:, t_valid_slice, :, h_valid_slice, w_valid_slice] = 1
 
-        yield tile_slice, weights.repeat(batch_size, 1, num_channels, 1, 1).to(latents.device)
+        yield tile_slice, weights
 
 
 class CogVideoXVividVRControlNetPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
@@ -614,21 +618,31 @@ class CogVideoXVividVRControlNetPipeline(DiffusionPipeline, CogVideoXLoraLoaderM
         if profile_cuda:
             torch.cuda.synchronize(latents.device)
         last_time = time.perf_counter()
-        image_rotary_emb = (
-            prepare_rotary_positional_embeddings(
-                latent_height=latents.shape[-2],
-                latent_width=latents.shape[-1],
-                num_frames=latents.shape[1],
-                patch_size=self.transformer.config.patch_size,
-                patch_size_t=self.transformer.config.patch_size_t,
-                attention_head_dim=self.transformer.config.attention_head_dim,
-                device=latents.device,
-                sample_height=self.transformer.config.sample_height,
-                sample_width=self.transformer.config.sample_width,
+        image_rotary_emb = None
+        if self.transformer.config.use_rotary_positional_embeddings:
+            rope_key = (
+                latents.shape[1],
+                latents.shape[-2],
+                latents.shape[-1],
+                str(latents.device),
+                latents.dtype,
             )
-            if self.transformer.config.use_rotary_positional_embeddings
-            else None
-        )
+            rope_cache = getattr(self, "_vivid_rope_cache", {})
+            image_rotary_emb = rope_cache.get(rope_key)
+            if image_rotary_emb is None:
+                image_rotary_emb = prepare_rotary_positional_embeddings(
+                    latent_height=latents.shape[-2],
+                    latent_width=latents.shape[-1],
+                    num_frames=latents.shape[1],
+                    patch_size=self.transformer.config.patch_size,
+                    patch_size_t=self.transformer.config.patch_size_t,
+                    attention_head_dim=self.transformer.config.attention_head_dim,
+                    device=latents.device,
+                    sample_height=self.transformer.config.sample_height,
+                    sample_width=self.transformer.config.sample_width,
+                )
+                rope_cache[rope_key] = image_rotary_emb
+                self._vivid_rope_cache = rope_cache
         if profile_cuda:
             torch.cuda.synchronize(latents.device)
         print(f'[Time] Prepare RoPE {time.perf_counter() - last_time:.2f} s')
@@ -830,13 +844,26 @@ class CogVideoXVividVRControlNetPipeline(DiffusionPipeline, CogVideoXLoraLoaderM
         tile_stride: Union[int, Tuple[int, int]] = 64,
         restoration_guidance_scale: float = -1.0,
     ):
-        tiling_infos = list(prepare_tiling_infos_generator(
-            latents=latents,
-            enable_spatial_tiling=enable_spatial_tiling,
-            enable_temporal_tiling=False,
-            tile_size=tile_size,
-            tile_stride=tile_stride,
-        ))
+        tiling_cache_key = (
+            tuple(latents.shape),
+            str(latents.device),
+            latents.dtype,
+            enable_spatial_tiling,
+            tuple(tile_size) if isinstance(tile_size, (tuple, list)) else tile_size,
+            tuple(tile_stride) if isinstance(tile_stride, (tuple, list)) else tile_stride,
+        )
+        tiling_cache = getattr(self, "_vivid_tiling_cache", {})
+        tiling_infos = tiling_cache.get(tiling_cache_key)
+        if tiling_infos is None:
+            tiling_infos = list(prepare_tiling_infos_generator(
+                latents=latents,
+                enable_spatial_tiling=enable_spatial_tiling,
+                enable_temporal_tiling=False,
+                tile_size=tile_size,
+                tile_stride=tile_stride,
+            ))
+            tiling_cache[tiling_cache_key] = tiling_infos
+            self._vivid_tiling_cache = tiling_cache
 
         latents_meshgrid = torch.zeros_like(latents)
         old_pred_original_sample_meshgrid = torch.zeros_like(latents)
