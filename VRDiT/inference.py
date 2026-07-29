@@ -5,7 +5,6 @@ import sys
 import cv2
 import math
 import json
-import hashlib
 import time
 import argparse
 import torch
@@ -20,13 +19,23 @@ from diffusers.pipelines.cogvideo.pipeline_cogvideox_vividvr import retrieve_tim
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname( __file__ ), '../')))
 
 from VRDiT.cogvlm2 import CogVLM2_Captioner
+from VRDiT.cache_utils import (
+    build_caption_cache_key,
+    caption_cache_path,
+    path_content_sha256,
+    path_manifest_fingerprint,
+)
 from VRDiT.colorfix import adaptive_instance_normalization
-from VRDiT.utils import VALID_IMAGE_EXTENSIONS, VALID_VIDEO_EXTENSIONS, free_memory, load_video, export_to_video, prepare_validation_prompts
-
-
-def caption_cache_path(cache_dir, cache_key):
-    digest = hashlib.sha256(cache_key.encode("utf-8")).hexdigest()[:16]
-    return os.path.join(cache_dir, f"{digest}.json")
+from VRDiT.utils import (
+    NEG_PROMPT,
+    POS_PROMPT,
+    VALID_IMAGE_EXTENSIONS,
+    VALID_VIDEO_EXTENSIONS,
+    export_to_video,
+    free_memory,
+    load_video,
+    prepare_validation_prompts,
+)
 
 
 def prepare_validation_prompts_cached(
@@ -147,9 +156,16 @@ def infer_whole_video(
 
     # prepare prompt
     video_for_caption = F.interpolate(control_video, size=(gen_height, gen_width), mode='bicubic')
-    cache_key = (
-        f"{os.path.abspath(info['path'])}|frames={control_video.size(0)}|fps={info['fps']}|"
-        f"resolution={gen_height}x{gen_width}|tile={tile_size}|stride={tile_stride}"
+    cache_key = build_caption_cache_key(
+        input_sha256=info.get("content_sha256", "cache-disabled"),
+        captioner_identity=args.caption_cache_identity,
+        segment={"kind": "whole", "frames": control_video.size(0)},
+        fps=info["fps"],
+        resolution=(gen_height, gen_width),
+        tile_size=tile_size,
+        tile_stride=tile_stride,
+        positive_prompt=POS_PROMPT,
+        negative_prompt=NEG_PROMPT,
     )
     prompt_list, negative_prompt_list = prepare_validation_prompts_cached(
         args=args,
@@ -228,10 +244,16 @@ def infer_split_clips(
 
         # prepare prompt
         video_for_caption = F.interpolate(clip_control_video, size=(gen_height, gen_width), mode='bicubic')
-        cache_key = (
-            f"{os.path.abspath(info['path'])}|clip={idx}|range={idx_begin}:{idx_end}|"
-            f"fps={info['fps']}|resolution={gen_height}x{gen_width}|"
-            f"tile={tile_size}|stride={tile_stride}"
+        cache_key = build_caption_cache_key(
+            input_sha256=info.get("content_sha256", "cache-disabled"),
+            captioner_identity=args.caption_cache_identity,
+            segment={"kind": "clip", "index": idx, "begin": idx_begin, "end": idx_end},
+            fps=info["fps"],
+            resolution=(gen_height, gen_width),
+            tile_size=tile_size,
+            tile_stride=tile_stride,
+            positive_prompt=POS_PROMPT,
+            negative_prompt=NEG_PROMPT,
         )
         prompt_list, negative_prompt_list = prepare_validation_prompts_cached(
             args=args,
@@ -405,6 +427,12 @@ def main():
     parser.add_argument("--resident_models", action="store_true", help="Keep the restoration pipeline resident on the GPU.")
     parser.add_argument("--profile_cuda", action="store_true", help="Synchronize CUDA around component timers and report peak allocation.")
     parser.add_argument("--caption_cache_dir", type=str, default="", help="Cache generated tile captions and reuse them on matching runs.")
+    parser.add_argument(
+        "--caption_cache_namespace",
+        type=str,
+        default="",
+        help="Optional explicit captioner identity used for cache invalidation.",
+    )
     parser.add_argument("--vae_tile_height", type=int, default=0, help="VAE sample-space tile height. 0 keeps the upstream default.")
     parser.add_argument("--vae_tile_width", type=int, default=0, help="VAE sample-space tile width. 0 keeps the upstream default.")
     parser.add_argument(
@@ -416,6 +444,13 @@ def main():
     parser.add_argument("--textfix", action='store_true')
     parser.add_argument("--save_images", action='store_true')
     args = parser.parse_args()
+    if args.caption_cache_dir:
+        args.caption_cache_identity = (
+            args.caption_cache_namespace
+            or path_manifest_fingerprint(args.cogvlm2_ckpt_path)
+        )
+    else:
+        args.caption_cache_identity = "cache-disabled"
 
     args.vividvr_ckpt_path = os.path.join(args.ckpt_dir, 'Vivid-VR')
     if args.textfix:
@@ -588,6 +623,10 @@ def main():
         if os.path.isfile(save_filepath):
             print(f"{info['path']} has already been processed, skipping...")
             continue
+
+        if args.caption_cache_dir:
+            print(f"Hashing input content for caption cache: {info['path']}")
+            info["content_sha256"] = path_content_sha256(info["path"])
 
         # [F, C, H, W]
         control_video = load_video(info['path'])

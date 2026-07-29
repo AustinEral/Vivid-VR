@@ -13,6 +13,8 @@ from typing import List, Tuple
 
 VALID_IMAGE_EXTENSIONS = ('jpg', 'jpeg', 'png', 'webp', 'bmp')
 VALID_VIDEO_EXTENSIONS = ('mp4', 'mov', 'avi', 'webm', 'mkv', 'y4m')
+POS_PROMPT = 'Cinematic, High Contrast, highly detailed, taken using a Canon EOS R camera, hyper detailed photo - realistic maximum detail, 32k, Color Grading, ultra HD, extreme meticulous detailing, skin pore detailing, hyper sharpness, perfect without deformations.'
+NEG_PROMPT = 'painting, oil painting, illustration, drawing, art, sketch, oil painting, cartoon, CG Style, 3D render, unreal engine, blurring, dirty, messy, worst quality, low quality, frames, watermark, signature, jpeg artifacts, deformed, lowres, over-smooth'
 
 
 def free_memory():
@@ -124,9 +126,6 @@ def prepare_tiling_infos_generator(
 
 
 def prepare_validation_prompts(video_for_caption, video_fps, captioner_model, tile_size, tile_stride, device='cuda'):
-    POS_PROMPT = 'Cinematic, High Contrast, highly detailed, taken using a Canon EOS R camera, hyper detailed photo - realistic maximum detail, 32k, Color Grading, ultra HD, extreme meticulous detailing, skin pore detailing, hyper sharpness, perfect without deformations.'
-    NEG_PROMPT = 'painting, oil painting, illustration, drawing, art, sketch, oil painting, cartoon, CG Style, 3D render, unreal engine, blurring, dirty, messy, worst quality, low quality, frames, watermark, signature, jpeg artifacts, deformed, lowres, over-smooth'
-
     tiling_infos = list(prepare_tiling_infos_generator(
         latents=video_for_caption.unsqueeze(0), # [B, T, C, H, W]
         enable_spatial_tiling=True,
