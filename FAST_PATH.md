@@ -73,6 +73,17 @@ landscape or square inputs.
 Add `--profile_cuda` when collecting synchronized component timings and peak
 memory. It is intended for benchmarking rather than routine output.
 
+The equivalent repository runner is:
+
+```bash
+VIVID_PYTHON=/path/to/python \
+  scripts/run_fast_path_portrait.sh /path/to/input /path/to/output
+```
+
+Override sampling with `VIVID_STEPS`, `VIVID_GUIDANCE_SCALE`, and
+`VIVID_RESTORATION_GUIDANCE`. Set `VIVID_PROFILE=0` for routine output after
+the configuration has been benchmarked.
+
 ## Internal Video Captions
 
 Vivid-VR uses CogVLM2 to describe spatial regions of every input video. Those
@@ -108,3 +119,11 @@ Omit `--resident_models` to retain upstream model CPU offload. Upstream reports
 approximately 43 GB VRAM with model CPU offload and approximately 25 GB with
 sequential CPU offload, at lower speed. The optimized lower-memory combination
 has not yet been benchmarked.
+
+## Tests
+
+Run the CPU-only cache and tiling tests with:
+
+```bash
+VIVID_PYTHON=/path/to/python scripts/run_unit_tests.sh
+```
