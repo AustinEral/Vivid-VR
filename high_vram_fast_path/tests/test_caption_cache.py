@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from VRDiT.cache_utils import (
+from high_vram_fast_path.cache_utils import (
     build_caption_cache_key,
     path_content_sha256,
     path_manifest_fingerprint,

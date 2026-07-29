@@ -4,8 +4,6 @@ import gc
 import sys
 import cv2
 import math
-import json
-import time
 import argparse
 import torch
 import torch.nn.functional as F
@@ -19,110 +17,13 @@ from diffusers.pipelines.cogvideo.pipeline_cogvideox_vividvr import retrieve_tim
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname( __file__ ), '../')))
 
 from VRDiT.cogvlm2 import CogVLM2_Captioner
-from VRDiT.cache_utils import (
-    build_caption_cache_key,
-    caption_cache_path,
-    path_content_sha256,
-    path_manifest_fingerprint,
-)
 from VRDiT.colorfix import adaptive_instance_normalization
-from VRDiT.utils import (
-    NEG_PROMPT,
-    POS_PROMPT,
-    VALID_IMAGE_EXTENSIONS,
-    VALID_VIDEO_EXTENSIONS,
-    export_to_video,
-    free_memory,
-    load_video,
-    prepare_validation_prompts,
-)
-
-
-def prepare_validation_prompts_cached(
-        args,
-        cache_key,
-        video_for_caption,
-        video_fps,
-        captioner_factory,
-        tile_size,
-        tile_stride,
-    ):
-    cache_path = None
-    if args.caption_cache_dir:
-        os.makedirs(args.caption_cache_dir, exist_ok=True)
-        cache_path = caption_cache_path(args.caption_cache_dir, cache_key)
-        if os.path.isfile(cache_path):
-            with open(cache_path, "r", encoding="utf-8") as handle:
-                cached = json.load(handle)
-            print(f"Loaded cached captions from {cache_path}")
-            return cached["prompt"], cached["negative_prompt"]
-
-    prompt_list, negative_prompt_list = prepare_validation_prompts(
-        video_for_caption=video_for_caption,
-        video_fps=video_fps,
-        captioner_model=captioner_factory(),
-        tile_size=tile_size,
-        tile_stride=tile_stride,
-        device=args.device,
-    )
-    if cache_path:
-        with open(cache_path, "w", encoding="utf-8") as handle:
-            json.dump(
-                {
-                    "cache_key": cache_key,
-                    "prompt": prompt_list,
-                    "negative_prompt": negative_prompt_list,
-                },
-                handle,
-                indent=2,
-            )
-        print(f"Cached captions at {cache_path}")
-    return prompt_list, negative_prompt_list
-
-
-def resolve_spatial_tiles(args, gen_height, gen_width, vae_scale_factor_spatial):
-    latent_height = math.ceil(gen_height / vae_scale_factor_spatial)
-    latent_width = math.ceil(gen_width / vae_scale_factor_spatial)
-
-    def resolve_size(value, fallback, full_size):
-        if value < 0:
-            return min(fallback, full_size)
-        if value == 0:
-            return full_size
-        return min(value, full_size)
-
-    tile_height = resolve_size(args.tile_height, args.tile_size, latent_height)
-    tile_width = resolve_size(args.tile_width, args.tile_size, latent_width)
-
-    overlap_height = tile_height // 2 if args.tile_overlap_height < 0 else args.tile_overlap_height
-    overlap_width = tile_width // 2 if args.tile_overlap_width < 0 else args.tile_overlap_width
-    if overlap_height >= tile_height or overlap_width >= tile_width:
-        raise ValueError("Tile overlap must be smaller than its corresponding tile dimension")
-
-    tile_size = (tile_height, tile_width)
-    tile_stride = (tile_height - overlap_height, tile_width - overlap_width)
-    return tile_size, tile_stride
-
-
-def compile_repeated_blocks(module, mode):
-    compiled_blocks = torch.nn.ModuleList()
-    for block in module.transformer_blocks:
-        compiled_blocks.append(
-            torch.compile(
-                block,
-                backend="inductor",
-                mode=mode,
-                fullgraph=True,
-                dynamic=False,
-            )
-        )
-    module.transformer_blocks = compiled_blocks
+from VRDiT.utils import VALID_IMAGE_EXTENSIONS, VALID_VIDEO_EXTENSIONS, free_memory, load_video, export_to_video, prepare_validation_prompts
 
 
 def infer_whole_video(
         args,
-        captioner_factory,
-        release_captioner,
+        captioner_model,
         pipe,
         info,
         control_video,
@@ -136,11 +37,6 @@ def infer_whole_video(
         num_padding_frames = 8 - (control_video.size(0) - 1) % 8
         control_video = torch.cat([control_video, control_video[-1:].repeat(num_padding_frames, 1, 1, 1)], dim=0)
 
-    tile_size, tile_stride = resolve_spatial_tiles(
-        args, gen_height, gen_width, vae_scale_factor_spatial
-    )
-    print(f"Latent spatial tile size {tile_size}, stride {tile_stride}")
-
     pipeline_args = {
         "control_video": control_video,
         "guidance_scale": args.guidance_scale,
@@ -149,34 +45,21 @@ def infer_whole_video(
         "width": gen_width,
         "num_inference_steps": args.num_inference_steps,
         "enable_spatial_tiling": True,
-        "tile_size": tile_size,
-        "tile_stride": tile_stride,
+        "tile_size": args.tile_size,
+        "tile_stride": args.tile_size // 2,
         "restoration_guidance_scale": args.restoration_guidance_scale,
     }
 
     # prepare prompt
     video_for_caption = F.interpolate(control_video, size=(gen_height, gen_width), mode='bicubic')
-    cache_key = build_caption_cache_key(
-        input_sha256=info.get("content_sha256", "cache-disabled"),
-        captioner_identity=args.caption_cache_identity,
-        segment={"kind": "whole", "frames": control_video.size(0)},
-        fps=info["fps"],
-        resolution=(gen_height, gen_width),
-        tile_size=tile_size,
-        tile_stride=tile_stride,
-        positive_prompt=POS_PROMPT,
-        negative_prompt=NEG_PROMPT,
-    )
-    prompt_list, negative_prompt_list = prepare_validation_prompts_cached(
-        args=args,
-        cache_key=cache_key,
+    prompt_list, negative_prompt_list = prepare_validation_prompts(
         video_for_caption=video_for_caption,
         video_fps=info['fps'],
-        captioner_factory=captioner_factory,
-        tile_size=tuple(i * vae_scale_factor_spatial for i in tile_size),
-        tile_stride=tuple(i * vae_scale_factor_spatial for i in tile_stride),
+        captioner_model=captioner_model,
+        tile_size=args.tile_size * vae_scale_factor_spatial,
+        tile_stride=(args.tile_size // 2) * vae_scale_factor_spatial,
+        device=args.device
     )
-    release_captioner()
     pipeline_args['prompt'] = prompt_list
     pipeline_args['negative_prompt'] = negative_prompt_list
 
@@ -197,8 +80,7 @@ def infer_whole_video(
 
 def infer_split_clips(
         args,
-        captioner_factory,
-        release_captioner,
+        captioner_model,
         pipe,
         info,
         control_video,
@@ -224,11 +106,6 @@ def infer_split_clips(
         num_clips += 1
     num_clips = max(1, num_clips)
 
-    tile_size, tile_stride = resolve_spatial_tiles(
-        args, gen_height, gen_width, vae_scale_factor_spatial
-    )
-    print(f"Latent spatial tile size {tile_size}, stride {tile_stride}")
-
     # 1. Cache clips' latents, prompt_embeds and some denoising arguments
     clips_info_cache = {}
     for idx in range(num_clips):
@@ -244,25 +121,13 @@ def infer_split_clips(
 
         # prepare prompt
         video_for_caption = F.interpolate(clip_control_video, size=(gen_height, gen_width), mode='bicubic')
-        cache_key = build_caption_cache_key(
-            input_sha256=info.get("content_sha256", "cache-disabled"),
-            captioner_identity=args.caption_cache_identity,
-            segment={"kind": "clip", "index": idx, "begin": idx_begin, "end": idx_end},
-            fps=info["fps"],
-            resolution=(gen_height, gen_width),
-            tile_size=tile_size,
-            tile_stride=tile_stride,
-            positive_prompt=POS_PROMPT,
-            negative_prompt=NEG_PROMPT,
-        )
-        prompt_list, negative_prompt_list = prepare_validation_prompts_cached(
-            args=args,
-            cache_key=cache_key,
+        prompt_list, negative_prompt_list = prepare_validation_prompts(
             video_for_caption=video_for_caption,
             video_fps=info['fps'],
-            captioner_factory=captioner_factory,
-            tile_size=tuple(i * vae_scale_factor_spatial for i in tile_size),
-            tile_stride=tuple(i * vae_scale_factor_spatial for i in tile_stride),
+            captioner_model=captioner_model,
+            tile_size=args.tile_size * vae_scale_factor_spatial,
+            tile_stride=(args.tile_size // 2) * vae_scale_factor_spatial,
+            device=args.device
         )
 
         # Prepare latents, prompt_embeds and some denoising arguments
@@ -278,8 +143,6 @@ def infer_split_clips(
         )
         clips_info_cache[idx]['num_padding_frames'] = num_padding_frames
         clips_info_cache[idx]['old_pred_original_sample'] = None
-
-    release_captioner()
     
     pipe._guidance_scale = args.guidance_scale
     pipe._attention_kwargs = None
@@ -342,8 +205,8 @@ def infer_split_clips(
                 extra_step_kwargs=extra_step_kwargs,
                 attention_kwargs=None,
                 enable_spatial_tiling=True,
-                tile_size=tile_size,
-                tile_stride=tile_stride,
+                tile_size=args.tile_size,
+                tile_stride=args.tile_size // 2,
                 restoration_guidance_scale=args.restoration_guidance_scale
             )
 
@@ -412,11 +275,6 @@ def main():
     parser.add_argument("--output_dir", type=str, default="./test_samples/outputs", help="Path to output videos directory.")
     parser.add_argument("--upscale", type=float, default=0., help='The upsample scale. Default upscale=0, short-size resized to 1024.')
     parser.add_argument('--tile_size', type=int, default=128)
-    parser.add_argument('--tile_height', type=int, default=-1, help='Latent tile height. -1 uses tile_size; 0 uses full height.')
-    parser.add_argument('--tile_width', type=int, default=-1, help='Latent tile width. -1 uses tile_size; 0 uses full width.')
-    parser.add_argument('--tile_overlap_height', type=int, default=-1, help='Latent overlap. -1 uses 50 percent.')
-    parser.add_argument('--tile_overlap_width', type=int, default=-1, help='Latent overlap. -1 uses 50 percent.')
-    parser.add_argument("--tile_blend", choices=("hard", "cosine"), default="hard", help="Blend overlapping denoising tiles.")
     parser.add_argument('--num_temporal_process_frames', type=int, default=121)
     parser.add_argument("--num_inference_steps", type=int, default=50)
     parser.add_argument("--guidance_scale", type=int, default=6)
@@ -424,33 +282,9 @@ def main():
     parser.add_argument("--use_dynamic_cfg", action="store_true", default=False)
     parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--resident_models", action="store_true", help="Keep the restoration pipeline resident on the GPU.")
-    parser.add_argument("--profile_cuda", action="store_true", help="Synchronize CUDA around component timers and report peak allocation.")
-    parser.add_argument("--caption_cache_dir", type=str, default="", help="Cache generated tile captions and reuse them on matching runs.")
-    parser.add_argument(
-        "--caption_cache_namespace",
-        type=str,
-        default="",
-        help="Optional explicit captioner identity used for cache invalidation.",
-    )
-    parser.add_argument("--vae_tile_height", type=int, default=0, help="VAE sample-space tile height. 0 keeps the upstream default.")
-    parser.add_argument("--vae_tile_width", type=int, default=0, help="VAE sample-space tile width. 0 keeps the upstream default.")
-    parser.add_argument(
-        "--compile_vae_decoder",
-        action="store_true",
-        help="Compile the VAE decoder for resident multi-clip batches.",
-    )
-    parser.add_argument("--compile_repeated_blocks", action="store_true", help="Compile transformer and ControlNet blocks regionally.")
     parser.add_argument("--textfix", action='store_true')
     parser.add_argument("--save_images", action='store_true')
     args = parser.parse_args()
-    if args.caption_cache_dir:
-        args.caption_cache_identity = (
-            args.caption_cache_namespace
-            or path_manifest_fingerprint(args.cogvlm2_ckpt_path)
-        )
-    else:
-        args.caption_cache_identity = "cache-disabled"
 
     args.vividvr_ckpt_path = os.path.join(args.ckpt_dir, 'Vivid-VR')
     if args.textfix:
@@ -459,24 +293,8 @@ def main():
 
     os.makedirs(args.output_dir, exist_ok=True)
 
-    captioner_model = None
-
-    def get_captioner():
-        nonlocal captioner_model
-        if captioner_model is None:
-            print("Loading CogVLM2 captioner")
-            captioner_model = CogVLM2_Captioner(model_path=args.cogvlm2_ckpt_path)
-        return captioner_model
-
-    def release_captioner():
-        nonlocal captioner_model
-        if captioner_model is None:
-            return
-        print("Releasing CogVLM2 captioner before restoration")
-        captioner_model.to(torch.device("cpu"))
-        del captioner_model
-        captioner_model = None
-        free_memory()
+    print("Loading CogVLM2 captioner")
+    captioner_model = CogVLM2_Captioner(model_path=args.cogvlm2_ckpt_path)
 
     print("Loading T5 text encoder")
     text_encoder = T5EncoderModel.from_pretrained(
@@ -507,14 +325,7 @@ def main():
     vae.requires_grad_(False)
     vae.to(dtype=torch.bfloat16)
     vae.enable_slicing()
-    vae.enable_tiling(
-        tile_sample_min_height=args.vae_tile_height or None,
-        tile_sample_min_width=args.vae_tile_width or None,
-    )
-    print(
-        "Using tiled VAE encode/decode "
-        f"with tile {args.vae_tile_height or 'upstream'}x{args.vae_tile_width or 'upstream'}"
-    )
+    vae.enable_tiling()
 
     print("Loading controlnet")
     controlnet = CogVideoXVividVRControlNetModel.from_transformer(
@@ -552,25 +363,9 @@ def main():
         torch_dtype=torch.bfloat16,
     )
 
-    if args.resident_models:
-        pipe.to(args.device)
-    else:
-        pipe.enable_model_cpu_offload(device=args.device)
-    pipe._profile_cuda = args.profile_cuda
-    pipe._vivid_tile_blend = args.tile_blend
-    if args.compile_vae_decoder:
-        print("Compiling VAE decoder")
-        pipe.vae.decoder = torch.compile(
-            pipe.vae.decoder,
-            backend="inductor",
-            mode="default",
-            fullgraph=False,
-            dynamic=False,
-        )
-    if args.compile_repeated_blocks:
-        print("Regionally compiling repeated blocks with mode=default")
-        compile_repeated_blocks(pipe.transformer, "default")
-        compile_repeated_blocks(pipe.controlnet, "default")
+    # enable cpu offload
+    pipe.enable_model_cpu_offload(device=args.device)  # faster, but use more GPU memory
+    # pipe.enable_sequential_cpu_offload(device=args.device)  # slower, but use less GPU memory
 
     # textfix
     if args.textfix:
@@ -603,8 +398,8 @@ def main():
             if not cap.isOpened():
                 print('Open video file fail!')
                 continue
-            width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-            height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            width = cap.get(cv2.CAP_PROP_FRAME_WIDTH)
+            height = cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
             fps = cap.get(cv2.CAP_PROP_FPS)
             validation_infos.append({
                 'path': os.path.join(args.input_dir, vn),
@@ -623,10 +418,6 @@ def main():
         if os.path.isfile(save_filepath):
             print(f"{info['path']} has already been processed, skipping...")
             continue
-
-        if args.caption_cache_dir:
-            print(f"Hashing input content for caption cache: {info['path']}")
-            info["content_sha256"] = path_content_sha256(info["path"])
 
         # [F, C, H, W]
         control_video = load_video(info['path'])
@@ -647,8 +438,7 @@ def main():
         if control_video.size(0) > args.num_temporal_process_frames:
             video = infer_split_clips(
                 args=args,
-                captioner_factory=get_captioner,
-                release_captioner=release_captioner,
+                captioner_model=captioner_model,
                 pipe=pipe,
                 info=info,
                 control_video=control_video,
@@ -660,8 +450,7 @@ def main():
         else:
             video = infer_whole_video(
                 args=args,
-                captioner_factory=get_captioner,
-                release_captioner=release_captioner,
+                captioner_model=captioner_model,
                 pipe=pipe,
                 info=info,
                 control_video=control_video,
@@ -671,9 +460,6 @@ def main():
             )
         
         # colorfix
-        if args.profile_cuda:
-            torch.cuda.synchronize(args.device)
-        postprocess_start = time.perf_counter()
         samples = adaptive_instance_normalization(torch.from_numpy(video).permute(0, 3, 1, 2).to(args.device), control_video.to(args.device))
 
         # textfix
@@ -682,17 +468,12 @@ def main():
 
         # save output video and image
         samples = samples.cpu().clip(0, 1).permute(0, 2, 3, 1).float().numpy()
-        if args.profile_cuda:
-            torch.cuda.synchronize(args.device)
-        print(f"StageDuration ColorAndTransfer: {time.perf_counter() - postprocess_start:.2f} s")
-        export_start = time.perf_counter()
         export_to_video(samples, save_filepath, fps=info['fps'])
         if args.save_images:
             image_dir = os.path.join(args.output_dir, "images", f"{basename}")
             os.makedirs(image_dir, exist_ok=True)
             for i in range(len(samples)):
                 Image.fromarray((samples[i] * 255).clip(0, 255).astype(np.uint8)).save(os.path.join(image_dir, f"{i:06d}.png"))
-        print(f"StageDuration Export: {time.perf_counter() - export_start:.2f} s")
 
         # print GPU memory usage
         print(torch.cuda.memory_summary(abbreviated=False))

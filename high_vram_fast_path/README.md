@@ -4,6 +4,11 @@ The optional high-VRAM inference path targets systems where the restoration
 pipeline fits on the GPU and where the released
 square tiling geometry performs unnecessary work on rectangular videos.
 
+The implementation is contained in `high_vram_fast_path/`. It does not modify
+`VRDiT/inference.py`, `VRDiT/utils.py`, or the released Diffusers pipeline.
+Standard Vivid-VR commands therefore retain their original behavior. Removing
+this directory removes the fast path completely.
+
 The fast path does not change model weights, BF16 precision, scheduler, CFG,
 sampling steps, or restoration guidance. It adds:
 
@@ -43,7 +48,7 @@ export PYTHONPATH="$PWD/src"
 export TORCHINDUCTOR_CACHE_DIR="$PWD/.cache/torchinductor"
 export PYTORCH_ALLOC_CONF="expandable_segments:True"
 
-python VRDiT/inference.py \
+python high_vram_fast_path/inference.py \
   --ckpt_dir=./ckpts \
   --cogvideox_ckpt_path=./ckpts/CogVideoX1.5-5B \
   --cogvlm2_ckpt_path=./ckpts/cogvlm2-llama3-caption \
@@ -77,7 +82,7 @@ The equivalent repository runner is:
 
 ```bash
 VIVID_PYTHON=/path/to/python \
-  scripts/run_fast_path_portrait.sh /path/to/input /path/to/output
+  high_vram_fast_path/run_portrait.sh /path/to/input /path/to/output
 ```
 
 Override sampling with `VIVID_STEPS`, `VIVID_GUIDANCE_SCALE`, and
@@ -125,5 +130,5 @@ has not yet been benchmarked.
 Run the CPU-only cache and tiling tests with:
 
 ```bash
-VIVID_PYTHON=/path/to/python scripts/run_unit_tests.sh
+VIVID_PYTHON=/path/to/python high_vram_fast_path/run_tests.sh
 ```

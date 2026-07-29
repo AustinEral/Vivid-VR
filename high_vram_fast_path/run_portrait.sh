@@ -3,8 +3,8 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 python="${VIVID_PYTHON:-python}"
-input_dir="${1:?Usage: scripts/run_fast_path_portrait.sh INPUT_DIR OUTPUT_DIR}"
-output_dir="${2:?Usage: scripts/run_fast_path_portrait.sh INPUT_DIR OUTPUT_DIR}"
+input_dir="${1:?Usage: high_vram_fast_path/run_portrait.sh INPUT_DIR OUTPUT_DIR}"
+output_dir="${2:?Usage: high_vram_fast_path/run_portrait.sh INPUT_DIR OUTPUT_DIR}"
 checkpoint_dir="${VIVID_CHECKPOINT_DIR:-${repo_root}/ckpts}"
 caption_cache="${VIVID_CAPTION_CACHE:-${repo_root}/.cache/captions}"
 inductor_cache="${VIVID_INDUCTOR_CACHE:-${repo_root}/.cache/torchinductor}"
@@ -44,7 +44,7 @@ export PYTORCH_ALLOC_CONF="${PYTORCH_ALLOC_CONF:-expandable_segments:True}"
 
 command=(
   "${python}"
-  "${repo_root}/VRDiT/inference.py"
+  "${repo_root}/high_vram_fast_path/inference.py"
   "--ckpt_dir=${checkpoint_dir}"
   "--cogvideox_ckpt_path=${checkpoint_dir}/CogVideoX1.5-5B"
   "--cogvlm2_ckpt_path=${checkpoint_dir}/cogvlm2-llama3-caption"

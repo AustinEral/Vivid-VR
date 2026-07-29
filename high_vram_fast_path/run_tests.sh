@@ -7,4 +7,4 @@ python="${VIVID_PYTHON:-python}"
 export PYTHONPATH="${repo_root}/src"
 
 cd "${repo_root}"
-exec "${python}" -m unittest discover -s tests
+exec "${python}" -m unittest discover -s high_vram_fast_path/tests

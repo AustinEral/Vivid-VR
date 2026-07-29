@@ -2,9 +2,9 @@ import unittest
 
 import torch
 
-from VRDiT.utils import prepare_tiling_infos_generator as prepare_caption_tiles
-from diffusers.pipelines.cogvideo.pipeline_cogvideox_vividvr import (
-    prepare_tiling_infos_generator as prepare_denoising_tiles,
+from high_vram_fast_path.tiling import (
+    prepare_caption_tiles,
+    prepare_denoising_tiles,
 )
 
 
