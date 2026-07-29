@@ -47,6 +47,21 @@ For more video visualizations, go checkout our <a href="https://csbhr.github.io/
 ## 🎬 Overview
 ![overall_structure](assets/framework.png)
 
+## ⚡ High-VRAM Fast Path
+
+The `high-vram-fastpath` branch adds adaptive rectangular latent tiling,
+resident-model execution, content-aware caption caching, normalized cosine
+tile blending, and regional `torch.compile`.
+
+On an RTX PRO 6000 Blackwell, a two-tile portrait configuration reduced
+measured denoising time per step by approximately 2.7x versus released square
+tiling on the same 121-frame development source. This is a preliminary
+single-system result, not a bit-exact optimization or public-dataset benchmark.
+
+- [Configuration and usage](FAST_PATH.md)
+- [Preliminary measurements](BENCHMARKS.md)
+- [Fidelity boundaries and rejected experiments](LIMITATIONS.md)
+
 ## 🔧 Dependencies and Installation
 1. Clone Repo
     ```bash
@@ -153,4 +168,3 @@ Trade-off between fidelity and realism:
 - cogvlm2-llama3-caption models are distributed under the terms of the [CogVLM2 License](https://modelscope.cn/models/ZhipuAI/cogvlm2-video-llama3-base/file/view/master?fileName=LICENSE&status=0) and [LLAMA3 License](https://modelscope.cn/models/ZhipuAI/cogvlm2-video-llama3-base/file/view/master?fileName=LLAMA3_LICENSE&status=0).
 - Real-ESRGAN models are distributed under the terms of the [BSD 3-Clause License](https://github.com/xinntao/Real-ESRGAN/blob/master/LICENSE).
 - easyocr models are distributed under the terms of the [JAIDED.AI Terms and Conditions](https://www.jaided.ai/terms/).
-
