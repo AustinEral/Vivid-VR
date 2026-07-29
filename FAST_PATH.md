@@ -1,7 +1,7 @@
 # High-VRAM Fast Path
 
-This branch adds an optional high-VRAM inference path for Vivid-VR. It targets
-systems where the restoration pipeline fits on the GPU and where the released
+The optional high-VRAM inference path targets systems where the restoration
+pipeline fits on the GPU and where the released
 square tiling geometry performs unnecessary work on rectangular videos.
 
 The fast path does not change model weights, BF16 precision, scheduler, CFG,

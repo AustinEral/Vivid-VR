@@ -49,9 +49,9 @@ For more video visualizations, go checkout our <a href="https://csbhr.github.io/
 
 ## ⚡ High-VRAM Fast Path
 
-The `high-vram-fastpath` branch adds adaptive rectangular latent tiling,
-resident-model execution, content-aware caption caching, normalized cosine
-tile blending, and regional `torch.compile`.
+Vivid-VR includes an optional high-VRAM inference path with adaptive rectangular
+latent tiling, resident-model execution, content-aware caption caching,
+normalized cosine tile blending, and regional `torch.compile`.
 
 On an RTX PRO 6000 Blackwell, a two-tile portrait configuration reduced
 measured denoising time per step by approximately 2.7x versus released square
