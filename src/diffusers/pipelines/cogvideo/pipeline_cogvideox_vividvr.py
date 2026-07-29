@@ -87,8 +87,19 @@ def prepare_tiling_infos_generator(
 
     batch_size, num_frames, num_channels, height, width = latents.shape
 
+    def spatial_pair(value):
+        if isinstance(value, (tuple, list)):
+            if len(value) != 2:
+                raise ValueError(f"Expected a spatial pair, got {value}")
+            return int(value[0]), int(value[1])
+        return int(value), int(value)
+
+    tile_height, tile_width = spatial_pair(tile_size)
+    stride_height, stride_width = spatial_pair(tile_stride)
+
     if not enable_spatial_tiling:
-        tile_size = max(height, width)
+        tile_height, tile_width = height, width
+        stride_height, stride_width = height, width
     if not enable_temporal_tiling:
         temporal_tile_size = num_frames
 
@@ -106,8 +117,8 @@ def prepare_tiling_infos_generator(
         return i_list, tile_size, tile_stride
 
     ti_list, t_tile_size, t_tile_stride = create_start_indices(num_frames, temporal_tile_size, temporal_tile_stride)
-    hi_list, h_tile_size, h_tile_stride = create_start_indices(height, tile_size, tile_stride)
-    wi_list, w_tile_size, w_tile_stride = create_start_indices(width, tile_size, tile_stride)
+    hi_list, h_tile_size, h_tile_stride = create_start_indices(height, tile_height, stride_height)
+    wi_list, w_tile_size, w_tile_stride = create_start_indices(width, tile_width, stride_width)
 
     def compute_valid_weights_range(i, i_end, size, tile_size, tile_stride):
         float_padding = (tile_size - tile_stride) / 2
@@ -122,7 +133,7 @@ def prepare_tiling_infos_generator(
         ti_end = min(ti + t_tile_size, num_frames)
         hi_end = min(hi + h_tile_size, height)
         wi_end = min(wi + w_tile_size, width)
-        tile_slice = [slice(None), slice(ti, ti_end), slice(None), slice(hi, hi_end), slice(wi, wi_end)]
+        tile_slice = (slice(None), slice(ti, ti_end), slice(None), slice(hi, hi_end), slice(wi, wi_end))
 
         t_valid_slice = compute_valid_weights_range(ti, ti_end, num_frames, t_tile_size, t_tile_stride)
         h_valid_slice = compute_valid_weights_range(hi, hi_end, height, h_tile_size, h_tile_stride)
@@ -599,7 +610,10 @@ class CogVideoXVividVRControlNetPipeline(DiffusionPipeline, CogVideoXLoraLoaderM
         timestep = timesteps[timestep_index]
         timestep_expand = timestep.expand(latents.shape[0])
 
-        last_time = time.time()
+        profile_cuda = bool(getattr(self, "_profile_cuda", False)) and latents.is_cuda
+        if profile_cuda:
+            torch.cuda.synchronize(latents.device)
+        last_time = time.perf_counter()
         image_rotary_emb = (
             prepare_rotary_positional_embeddings(
                 latent_height=latents.shape[-2],
@@ -615,8 +629,10 @@ class CogVideoXVividVRControlNetPipeline(DiffusionPipeline, CogVideoXLoraLoaderM
             if self.transformer.config.use_rotary_positional_embeddings
             else None
         )
-        print(f'[Time] Prepare RoPE {time.time() - last_time:.2f} s')
-        last_time = time.time()
+        if profile_cuda:
+            torch.cuda.synchronize(latents.device)
+        print(f'[Time] Prepare RoPE {time.perf_counter() - last_time:.2f} s')
+        last_time = time.perf_counter()
 
         latent_model_input = torch.cat([latents] * 2) if do_classifier_free_guidance else latents
         latent_model_input = self.scheduler.scale_model_input(latent_model_input, timestep)
@@ -637,8 +653,10 @@ class CogVideoXVividVRControlNetPipeline(DiffusionPipeline, CogVideoXLoraLoaderM
             return_dict=False,
         )[0]
         control_hidden_states = [[x.to(prompt_embeds.dtype) for x in state] for state in control_hidden_states]
-        print(f'[Time] Controlnet {time.time() - last_time:.2f} s')
-        last_time = time.time()
+        if profile_cuda:
+            torch.cuda.synchronize(latents.device)
+        print(f'[Time] Controlnet {time.perf_counter() - last_time:.2f} s')
+        last_time = time.perf_counter()
 
         # predict noise model_output
         noise_pred = self.transformer(
@@ -652,8 +670,10 @@ class CogVideoXVividVRControlNetPipeline(DiffusionPipeline, CogVideoXLoraLoaderM
             return_dict=False,
         )[0]
         noise_pred = noise_pred.float()
-        print(f'[Time] Transformer {time.time() - last_time:.2f} s')
-        last_time = time.time()
+        if profile_cuda:
+            torch.cuda.synchronize(latents.device)
+        print(f'[Time] Transformer {time.perf_counter() - last_time:.2f} s')
+        last_time = time.perf_counter()
 
         # perform guidance
         if use_dynamic_cfg:
@@ -680,8 +700,9 @@ class CogVideoXVividVRControlNetPipeline(DiffusionPipeline, CogVideoXLoraLoaderM
                 restoration_ori_latent=control_latents,
             )
         latents = latents.to(prompt_embeds.dtype)
-        print(f'[Time] Scheduler {time.time() - last_time:.2f} s')
-        last_time = time.time()
+        if profile_cuda:
+            torch.cuda.synchronize(latents.device)
+        print(f'[Time] Scheduler {time.perf_counter() - last_time:.2f} s')
 
         return latents, old_pred_original_sample
     
@@ -805,8 +826,8 @@ class CogVideoXVividVRControlNetPipeline(DiffusionPipeline, CogVideoXLoraLoaderM
         extra_step_kwargs: Optional[Dict[str, Any]] = None,
         attention_kwargs: Optional[Dict[str, Any]] = None,
         enable_spatial_tiling: bool = False,
-        tile_size: int = 128,
-        tile_stride: int = 64,
+        tile_size: Union[int, Tuple[int, int]] = 128,
+        tile_stride: Union[int, Tuple[int, int]] = 64,
         restoration_guidance_scale: float = -1.0,
     ):
         tiling_infos = list(prepare_tiling_infos_generator(
@@ -823,7 +844,10 @@ class CogVideoXVividVRControlNetPipeline(DiffusionPipeline, CogVideoXLoraLoaderM
 
         for tile_index, (tile_slice, tile_weights) in enumerate(tiling_infos):
             print(f'TileIndex {tile_index}, Slice {tile_slice}')
-            last_time = time.time()
+            if bool(getattr(self, "_profile_cuda", False)) and latents.is_cuda:
+                torch.cuda.synchronize(latents.device)
+                torch.cuda.reset_peak_memory_stats(latents.device)
+            last_time = time.perf_counter()
             prompt_slice = slice(tile_index, tile_index + 1)
             
             tile_latents, tile_old_pred_original_sample = self.denoise_step(
@@ -847,7 +871,11 @@ class CogVideoXVividVRControlNetPipeline(DiffusionPipeline, CogVideoXLoraLoaderM
             latents_meshgrid[tile_slice] += tile_latents * tile_weights
             old_pred_original_sample_meshgrid[tile_slice] += tile_old_pred_original_sample * tile_weights
             weights_meshgrid[tile_slice] += tile_weights
-            print(f"TileProcessDuration: {time.time() - last_time}")
+            if bool(getattr(self, "_profile_cuda", False)) and latents.is_cuda:
+                torch.cuda.synchronize(latents.device)
+                peak_gib = torch.cuda.max_memory_allocated(latents.device) / (1024 ** 3)
+                print(f"TilePeakAllocatedGiB: {peak_gib:.2f}")
+            print(f"TileProcessDuration: {time.perf_counter() - last_time}")
 
         latents = latents_meshgrid / weights_meshgrid
         old_pred_original_sample = old_pred_original_sample_meshgrid / weights_meshgrid

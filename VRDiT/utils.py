@@ -78,8 +78,20 @@ def prepare_tiling_infos_generator(
     temporal_tile_size=121, temporal_tile_stride=60
 ):
     batch_size, num_frames, num_channels, height, width = latents.shape
+
+    def spatial_pair(value):
+        if isinstance(value, (tuple, list)):
+            if len(value) != 2:
+                raise ValueError(f"Expected a spatial pair, got {value}")
+            return int(value[0]), int(value[1])
+        return int(value), int(value)
+
+    tile_height, tile_width = spatial_pair(tile_size)
+    stride_height, stride_width = spatial_pair(tile_stride)
+
     if not enable_spatial_tiling:
-        tile_size = max(height, width)
+        tile_height, tile_width = height, width
+        stride_height, stride_width = height, width
     if not enable_temporal_tiling:
         temporal_tile_size = num_frames
 
@@ -97,15 +109,15 @@ def prepare_tiling_infos_generator(
         return i_list, tile_size, tile_stride
 
     ti_list, t_tile_size, t_tile_stride = create_start_indices(num_frames, temporal_tile_size, temporal_tile_stride)
-    hi_list, h_tile_size, h_tile_stride = create_start_indices(height, tile_size, tile_stride)
-    wi_list, w_tile_size, w_tile_stride = create_start_indices(width, tile_size, tile_stride)
+    hi_list, h_tile_size, h_tile_stride = create_start_indices(height, tile_height, stride_height)
+    wi_list, w_tile_size, w_tile_stride = create_start_indices(width, tile_width, stride_width)
 
     tile_slice_list = []
     for ti, hi, wi in itertools.product(ti_list, hi_list, wi_list):
         ti_end = min(ti + t_tile_size, num_frames)
         hi_end = min(hi + h_tile_size, height)
         wi_end = min(wi + w_tile_size, width)
-        tile_slice = [slice(None), slice(ti, ti_end), slice(None), slice(hi, hi_end), slice(wi, wi_end)]
+        tile_slice = (slice(None), slice(ti, ti_end), slice(None), slice(hi, hi_end), slice(wi, wi_end))
         tile_slice_list.append(tile_slice)
 
     return tile_slice_list

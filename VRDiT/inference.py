@@ -21,6 +21,30 @@ from VRDiT.colorfix import adaptive_instance_normalization
 from VRDiT.utils import VALID_IMAGE_EXTENSIONS, VALID_VIDEO_EXTENSIONS, free_memory, load_video, export_to_video, prepare_validation_prompts
 
 
+def resolve_spatial_tiles(args, gen_height, gen_width, vae_scale_factor_spatial):
+    latent_height = math.ceil(gen_height / vae_scale_factor_spatial)
+    latent_width = math.ceil(gen_width / vae_scale_factor_spatial)
+
+    def resolve_size(value, fallback, full_size):
+        if value < 0:
+            return min(fallback, full_size)
+        if value == 0:
+            return full_size
+        return min(value, full_size)
+
+    tile_height = resolve_size(args.tile_height, args.tile_size, latent_height)
+    tile_width = resolve_size(args.tile_width, args.tile_size, latent_width)
+
+    overlap_height = tile_height // 2 if args.tile_overlap_height < 0 else args.tile_overlap_height
+    overlap_width = tile_width // 2 if args.tile_overlap_width < 0 else args.tile_overlap_width
+    if overlap_height >= tile_height or overlap_width >= tile_width:
+        raise ValueError("Tile overlap must be smaller than its corresponding tile dimension")
+
+    tile_size = (tile_height, tile_width)
+    tile_stride = (tile_height - overlap_height, tile_width - overlap_width)
+    return tile_size, tile_stride
+
+
 def infer_whole_video(
         args,
         captioner_model,
@@ -37,6 +61,11 @@ def infer_whole_video(
         num_padding_frames = 8 - (control_video.size(0) - 1) % 8
         control_video = torch.cat([control_video, control_video[-1:].repeat(num_padding_frames, 1, 1, 1)], dim=0)
 
+    tile_size, tile_stride = resolve_spatial_tiles(
+        args, gen_height, gen_width, vae_scale_factor_spatial
+    )
+    print(f"Latent spatial tile size {tile_size}, stride {tile_stride}")
+
     pipeline_args = {
         "control_video": control_video,
         "guidance_scale": args.guidance_scale,
@@ -45,8 +74,8 @@ def infer_whole_video(
         "width": gen_width,
         "num_inference_steps": args.num_inference_steps,
         "enable_spatial_tiling": True,
-        "tile_size": args.tile_size,
-        "tile_stride": args.tile_size // 2,
+        "tile_size": tile_size,
+        "tile_stride": tile_stride,
         "restoration_guidance_scale": args.restoration_guidance_scale,
     }
 
@@ -56,8 +85,8 @@ def infer_whole_video(
         video_for_caption=video_for_caption,
         video_fps=info['fps'],
         captioner_model=captioner_model,
-        tile_size=args.tile_size * vae_scale_factor_spatial,
-        tile_stride=(args.tile_size // 2) * vae_scale_factor_spatial,
+        tile_size=tuple(i * vae_scale_factor_spatial for i in tile_size),
+        tile_stride=tuple(i * vae_scale_factor_spatial for i in tile_stride),
         device=args.device
     )
     pipeline_args['prompt'] = prompt_list
@@ -106,6 +135,11 @@ def infer_split_clips(
         num_clips += 1
     num_clips = max(1, num_clips)
 
+    tile_size, tile_stride = resolve_spatial_tiles(
+        args, gen_height, gen_width, vae_scale_factor_spatial
+    )
+    print(f"Latent spatial tile size {tile_size}, stride {tile_stride}")
+
     # 1. Cache clips' latents, prompt_embeds and some denoising arguments
     clips_info_cache = {}
     for idx in range(num_clips):
@@ -125,8 +159,8 @@ def infer_split_clips(
             video_for_caption=video_for_caption,
             video_fps=info['fps'],
             captioner_model=captioner_model,
-            tile_size=args.tile_size * vae_scale_factor_spatial,
-            tile_stride=(args.tile_size // 2) * vae_scale_factor_spatial,
+            tile_size=tuple(i * vae_scale_factor_spatial for i in tile_size),
+            tile_stride=tuple(i * vae_scale_factor_spatial for i in tile_stride),
             device=args.device
         )
 
@@ -205,8 +239,8 @@ def infer_split_clips(
                 extra_step_kwargs=extra_step_kwargs,
                 attention_kwargs=None,
                 enable_spatial_tiling=True,
-                tile_size=args.tile_size,
-                tile_stride=args.tile_size // 2,
+                tile_size=tile_size,
+                tile_stride=tile_stride,
                 restoration_guidance_scale=args.restoration_guidance_scale
             )
 
@@ -275,6 +309,10 @@ def main():
     parser.add_argument("--output_dir", type=str, default="./test_samples/outputs", help="Path to output videos directory.")
     parser.add_argument("--upscale", type=float, default=0., help='The upsample scale. Default upscale=0, short-size resized to 1024.')
     parser.add_argument('--tile_size', type=int, default=128)
+    parser.add_argument('--tile_height', type=int, default=-1, help='Latent tile height. -1 uses tile_size; 0 uses full height.')
+    parser.add_argument('--tile_width', type=int, default=-1, help='Latent tile width. -1 uses tile_size; 0 uses full width.')
+    parser.add_argument('--tile_overlap_height', type=int, default=-1, help='Latent overlap. -1 uses 50 percent.')
+    parser.add_argument('--tile_overlap_width', type=int, default=-1, help='Latent overlap. -1 uses 50 percent.')
     parser.add_argument('--num_temporal_process_frames', type=int, default=121)
     parser.add_argument("--num_inference_steps", type=int, default=50)
     parser.add_argument("--guidance_scale", type=int, default=6)
@@ -282,6 +320,8 @@ def main():
     parser.add_argument("--use_dynamic_cfg", action="store_true", default=False)
     parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--resident_models", action="store_true", help="Keep the restoration pipeline resident on the GPU.")
+    parser.add_argument("--profile_cuda", action="store_true", help="Synchronize CUDA around component timers and report peak allocation.")
     parser.add_argument("--textfix", action='store_true')
     parser.add_argument("--save_images", action='store_true')
     args = parser.parse_args()
@@ -363,9 +403,11 @@ def main():
         torch_dtype=torch.bfloat16,
     )
 
-    # enable cpu offload
-    pipe.enable_model_cpu_offload(device=args.device)  # faster, but use more GPU memory
-    # pipe.enable_sequential_cpu_offload(device=args.device)  # slower, but use less GPU memory
+    if args.resident_models:
+        pipe.to(args.device)
+    else:
+        pipe.enable_model_cpu_offload(device=args.device)
+    pipe._profile_cuda = args.profile_cuda
 
     # textfix
     if args.textfix:
@@ -398,8 +440,8 @@ def main():
             if not cap.isOpened():
                 print('Open video file fail!')
                 continue
-            width = cap.get(cv2.CAP_PROP_FRAME_WIDTH)
-            height = cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
+            width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
             fps = cap.get(cv2.CAP_PROP_FPS)
             validation_infos.append({
                 'path': os.path.join(args.input_dir, vn),
