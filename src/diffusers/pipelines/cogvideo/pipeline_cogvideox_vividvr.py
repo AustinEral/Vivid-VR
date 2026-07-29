@@ -150,6 +150,7 @@ def prepare_tiling_infos_generator(
                 weights[-overlap:] = ramp.to(dtype=dtype)
         return weights
 
+    tiles = []
     for ti_index, hi_index, wi_index in itertools.product(
         range(len(ti_list)), range(len(hi_list)), range(len(wi_list))
     ):
@@ -187,7 +188,23 @@ def prepare_tiling_infos_generator(
         else:
             raise ValueError(f"Unsupported tile blend mode: {blend_mode}")
 
-        yield tile_slice, weights
+        tiles.append((tile_slice, weights))
+
+    if blend_mode == "cosine":
+        weight_sum = torch.zeros(
+            (1, num_frames, 1, height, width),
+            device=latents.device,
+            dtype=latents.dtype,
+        )
+        for tile_slice, weights in tiles:
+            weight_sum[tile_slice] += weights
+        if torch.any(weight_sum <= 0):
+            raise RuntimeError("Cosine tile blending left part of the latent uncovered")
+        for tile_slice, weights in tiles:
+            yield tile_slice, weights / weight_sum[tile_slice]
+        return
+
+    yield from tiles
 
 
 class CogVideoXVividVRControlNetPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
