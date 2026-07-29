@@ -6,6 +6,7 @@ import cv2
 import math
 import json
 import hashlib
+import time
 import argparse
 import torch
 import torch.nn.functional as F
@@ -92,6 +93,21 @@ def resolve_spatial_tiles(args, gen_height, gen_width, vae_scale_factor_spatial)
     tile_size = (tile_height, tile_width)
     tile_stride = (tile_height - overlap_height, tile_width - overlap_width)
     return tile_size, tile_stride
+
+
+def compile_repeated_blocks(module, mode):
+    compiled_blocks = torch.nn.ModuleList()
+    for block in module.transformer_blocks:
+        compiled_blocks.append(
+            torch.compile(
+                block,
+                backend="inductor",
+                mode=mode,
+                fullgraph=True,
+                dynamic=False,
+            )
+        )
+    module.transformer_blocks = compiled_blocks
 
 
 def infer_whole_video(
@@ -391,7 +407,12 @@ def main():
     parser.add_argument("--caption_cache_dir", type=str, default="", help="Cache generated tile captions and reuse them on matching runs.")
     parser.add_argument("--vae_tile_height", type=int, default=0, help="VAE sample-space tile height. 0 keeps the upstream default.")
     parser.add_argument("--vae_tile_width", type=int, default=0, help="VAE sample-space tile width. 0 keeps the upstream default.")
-    parser.add_argument("--fuse_qkv", action="store_true", help="Fuse transformer QKV projections before inference.")
+    parser.add_argument(
+        "--compile_vae_decoder",
+        action="store_true",
+        help="Compile the VAE decoder for resident multi-clip batches.",
+    )
+    parser.add_argument("--compile_repeated_blocks", action="store_true", help="Compile transformer and ControlNet blocks regionally.")
     parser.add_argument("--textfix", action='store_true')
     parser.add_argument("--save_images", action='store_true')
     args = parser.parse_args()
@@ -455,6 +476,10 @@ def main():
         tile_sample_min_height=args.vae_tile_height or None,
         tile_sample_min_width=args.vae_tile_width or None,
     )
+    print(
+        "Using tiled VAE encode/decode "
+        f"with tile {args.vae_tile_height or 'upstream'}x{args.vae_tile_width or 'upstream'}"
+    )
 
     print("Loading controlnet")
     controlnet = CogVideoXVividVRControlNetModel.from_transformer(
@@ -498,8 +523,19 @@ def main():
         pipe.enable_model_cpu_offload(device=args.device)
     pipe._profile_cuda = args.profile_cuda
     pipe._vivid_tile_blend = args.tile_blend
-    if args.fuse_qkv:
-        pipe.fuse_qkv_projections()
+    if args.compile_vae_decoder:
+        print("Compiling VAE decoder")
+        pipe.vae.decoder = torch.compile(
+            pipe.vae.decoder,
+            backend="inductor",
+            mode="default",
+            fullgraph=False,
+            dynamic=False,
+        )
+    if args.compile_repeated_blocks:
+        print("Regionally compiling repeated blocks with mode=default")
+        compile_repeated_blocks(pipe.transformer, "default")
+        compile_repeated_blocks(pipe.controlnet, "default")
 
     # textfix
     if args.textfix:
@@ -596,6 +632,9 @@ def main():
             )
         
         # colorfix
+        if args.profile_cuda:
+            torch.cuda.synchronize(args.device)
+        postprocess_start = time.perf_counter()
         samples = adaptive_instance_normalization(torch.from_numpy(video).permute(0, 3, 1, 2).to(args.device), control_video.to(args.device))
 
         # textfix
@@ -604,12 +643,17 @@ def main():
 
         # save output video and image
         samples = samples.cpu().clip(0, 1).permute(0, 2, 3, 1).float().numpy()
+        if args.profile_cuda:
+            torch.cuda.synchronize(args.device)
+        print(f"StageDuration ColorAndTransfer: {time.perf_counter() - postprocess_start:.2f} s")
+        export_start = time.perf_counter()
         export_to_video(samples, save_filepath, fps=info['fps'])
         if args.save_images:
             image_dir = os.path.join(args.output_dir, "images", f"{basename}")
             os.makedirs(image_dir, exist_ok=True)
             for i in range(len(samples)):
                 Image.fromarray((samples[i] * 255).clip(0, 255).astype(np.uint8)).save(os.path.join(image_dir, f"{i:06d}.png"))
+        print(f"StageDuration Export: {time.perf_counter() - export_start:.2f} s")
 
         # print GPU memory usage
         print(torch.cuda.memory_summary(abbreviated=False))

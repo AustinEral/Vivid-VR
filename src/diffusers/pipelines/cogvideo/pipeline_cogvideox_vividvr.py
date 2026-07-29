@@ -554,7 +554,11 @@ class CogVideoXVividVRControlNetPipeline(DiffusionPipeline, CogVideoXLoraLoaderM
         tile_stride: int = 64,
         restoration_guidance_scale: float = -1.0,
     ) -> Union[CogVideoXPipelineOutput, Tuple]:
-        
+        profile_cuda = bool(getattr(self, "_profile_cuda", False)) and torch.cuda.is_available()
+        if profile_cuda:
+            torch.cuda.synchronize()
+        stage_start = time.perf_counter()
+
         # 1. Prepare latents, prompt_embeds and some denoising arguments
         pre_denoise_return = self.pre_denoise_process(
             control_video=control_video,
@@ -572,6 +576,9 @@ class CogVideoXVividVRControlNetPipeline(DiffusionPipeline, CogVideoXLoraLoaderM
             max_sequence_length=max_sequence_length,
             enable_spatial_tiling=enable_spatial_tiling
         )
+        if profile_cuda:
+            torch.cuda.synchronize()
+        print(f"StageDuration PreDenoise: {time.perf_counter() - stage_start:.2f} s")
         latents = pre_denoise_return["latents"]
         control_latents = pre_denoise_return["control_latents"]
         prompt_embeds = pre_denoise_return["prompt_embeds"]
@@ -599,6 +606,9 @@ class CogVideoXVividVRControlNetPipeline(DiffusionPipeline, CogVideoXLoraLoaderM
         ofs_emb = None if self.transformer.config.ofs_embed_dim is None else latents.new_full((1,), fill_value=2.0)
 
         # 5. Denoising loop
+        if profile_cuda:
+            torch.cuda.synchronize()
+        stage_start = time.perf_counter()
         num_warmup_steps = max(len(timesteps) - num_inference_steps * self.scheduler.order, 0)
         old_pred_original_sample = None
         with self.progress_bar(total=num_inference_steps) as progress_bar:
@@ -630,8 +640,14 @@ class CogVideoXVividVRControlNetPipeline(DiffusionPipeline, CogVideoXLoraLoaderM
 
                 if i == len(timesteps) - 1 or ((i + 1) > num_warmup_steps and (i + 1) % self.scheduler.order == 0):
                     progress_bar.update()
-        
+        if profile_cuda:
+            torch.cuda.synchronize()
+        print(f"StageDuration Denoise: {time.perf_counter() - stage_start:.2f} s")
+
         # 6. VAE decoding
+        if profile_cuda:
+            torch.cuda.synchronize()
+        stage_start = time.perf_counter()
         video = self.post_denoise_process(
             latents=latents,
             num_latent_padding_frames=num_latent_padding_frames,
@@ -639,6 +655,9 @@ class CogVideoXVividVRControlNetPipeline(DiffusionPipeline, CogVideoXLoraLoaderM
             ori_width=ori_width,
             output_type=output_type,
         )
+        if profile_cuda:
+            torch.cuda.synchronize()
+        print(f"StageDuration PostDenoise: {time.perf_counter() - stage_start:.2f} s")
 
         # Offload all models
         self.maybe_free_model_hooks()
